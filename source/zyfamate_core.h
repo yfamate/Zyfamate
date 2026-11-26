@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <cstring>
 #include <cstdlib>
+#include <string>
+#include <unordered_map>
 #ifndef CYF_ZYF_TEST_STAGE
 #define CYF_ZYF_TEST_STAGE(n) ((void) 0)
 #endif
@@ -941,7 +943,7 @@ struct ZCtx {
     int g_attacker_ = 0;
     SupTab proof_tab_s_ {}, nomate_tab_s_ {};
     SupTab *proof_tab_ = NULL, *nomate_tab_ = NULL;
-    long g_limit_ = 0;
+    int64_t g_limit_ = 0;   
     double g_t0_ = 0, g_tlimit_ = 0;
     uint64_t* tw_key_ = NULL;
     uint64_t (*tw_cause_)[TWK] = NULL;
@@ -1044,6 +1046,7 @@ static void hash_autosize_once(void) {
     tt_bits = fit_bits(budget * 55 / 100, 20, 20, 30);
     st_bits = fit_bits(budget * 35 / 100, 64, 18, 28);
     tw_bits = fit_bits(budget * 10 / 100, 106, 16, 24);
+    
     tt_size = (size_t) 1 << tt_bits;
     tt_mask = tt_size - 1;
     st_size = (size_t) 1 << st_bits;
@@ -1357,7 +1360,7 @@ static void sup_rec(SupTab* tab, uint64_t bk, uint64_t A, uint64_t D) {
     tab->h[s].dh = D;
 }
 
-static __thread long g_nodes;
+static __thread int64_t g_nodes;   
 static __thread jmp_buf g_jmp;   
 
 static __thread int g_stop_reason = 0;
@@ -3012,7 +3015,7 @@ static int mid(Pos* p, int thpn, int thdn, uint64_t* rtout) {
             if (t - g_usi_last_info >= 1.0) {
                 g_usi_last_info = t;
                 long nps = t > 0 ? (long) (g_nodes / t) : 0;
-                printf("info nodes %ld nps %ld\n", g_nodes, nps);
+                printf("info nodes %lld nps %ld\n", (long long) g_nodes, nps);
                 fflush(stdout);
             }
         }
@@ -3206,8 +3209,9 @@ static int mid(Pos* p, int thpn, int thdn, uint64_t* rtout) {
                     best2 = cpn;
             }
             {
+                
                 int64_t dd = dnsum + dnmax;
-                dn = dd > INF ? INF : (int) dd;
+                dn = dd >= INF ? (pn == 0 ? INF : INF - 1) : (int) dd;
             }
         }
         else {
@@ -3257,7 +3261,7 @@ static int mid(Pos* p, int thpn, int thdn, uint64_t* rtout) {
             }
             {
                 int64_t pp = pnsum + pnmax;
-                pn = pp > INF ? INF : (int) pp;
+                pn = pp >= INF ? (dn == 0 ? INF : INF - 1) : (int) pp;   
             }
             int anyd = 0;
             for (int i = 0; i < nm; i++)
@@ -3265,7 +3269,7 @@ static int mid(Pos* p, int thpn, int thdn, uint64_t* rtout) {
                     anyd = 1;
                     break;
                 }
-            if (anyd && pn < INF)
+            if (anyd && pn < INF - 1)
                 pn += 1;                       
         }
         if (pn == 0 && is_or && g_yexport && best >= 0 && g_yexport->size() < g_yexport_cap) {
@@ -3578,7 +3582,7 @@ static void mid_par(Pos* p, int thpn, int thdn, int* outrep) {
     }
 }
 
-static int solve(Pos* p, long nodelimit, double tlimit, long* nodes_out) {
+static int solve(Pos* p, int64_t nodelimit, double tlimit, long* nodes_out) {
     g_attacker = p->side;
     tt_init();
     twin_init();
@@ -4603,7 +4607,320 @@ static double usi_post_budget(void) {
     return b < 0.05 ? 0.05 : b;
 }
 
+
+#define LPV_INF (1 << 29)
+#define LPV_MEMO_CAP 6000000
+#define LPV_REPROVE_NODES 4000000L
+static __thread std::unordered_map<uint64_t, int>* g_lpv_memo = nullptr;
+static __thread double g_lpv_deadline = 0;
+static __thread int g_lpv_abort = 0;
+static __thread long g_lpv_reproofs = 0, g_lpv_onpath = 0, g_lpv_rnodes = 0;
+static const long LPV_CAPS[] = {3000L, 60000L, 1000000L, LPV_REPROVE_NODES};   
+static int lpv_reprove(Pos* p, long cap = LPV_REPROVE_NODES) {   
+    if (g_lpv_abort)
+        return 0;
+    jmp_buf sj;
+    memcpy(sj, g_jmp, sizeof(jmp_buf));
+    const int64_t sl = g_limit, sn = g_nodes;
+    const double st0 = g_t0, stl = g_tlimit;
+    const int susp = usp, spl = g_pathlen, ssr = g_stop_reason;
+    Pos q = *p;
+    g_t0 = now();
+    g_tlimit = g_lpv_deadline - g_t0;
+    g_nodes = 0;
+    g_limit = cap;
+    ++g_lpv_reproofs;
+    if (!setjmp(g_jmp)) {
+        uint64_t rt[16];
+        mid(&q, INF, INF, rt);
+    }
+    else if (g_stop_reason == 2 || g_stop_reason == 3)
+        g_lpv_abort = 1;   
+    g_lpv_rnodes += g_nodes;
+    memcpy(g_jmp, sj, sizeof(jmp_buf));
+    g_limit = sl;
+    g_nodes = sn;
+    g_t0 = st0;
+    g_tlimit = stl;
+    usp = susp;
+    g_pathlen = spl;
+    g_stop_reason = ssr;
+    int pn, dn;
+    tt_read_ghi(p->key, &pn, &dn);
+    return pn == 0;
+}
+
+static inline int lpv_get(uint64_t k, int* v) {
+    auto it = g_lpv_memo->find(k);
+    if (it == g_lpv_memo->end())
+        return 0;
+    *v = it->second >> 1;
+    return (it->second & 1) ? 2 : 1;   
+}
+static int lpv_dist(Pos* p, int root, int B) {   
+    if (g_lpv_abort)
+        return LPV_INF;
+    if (g_stop.load(std::memory_order_relaxed) || g_usi_user_stop.load(std::memory_order_relaxed) || now() > g_lpv_deadline
+        || g_lpv_memo->size() > LPV_MEMO_CAP) {
+        g_lpv_abort = 1;
+        return LPV_INF;
+    }
+    int mv0, mk = lpv_get(p->key, &mv0);
+    if (mk == 1 || (mk == 2 && mv0 >= B))
+        return mv0;
+    if (g_pathlen >= ZYF_MAX_DEPTH - 64)
+        return LPV_INF;
+    const long op0 = g_lpv_onpath;
+    int mv[MAXMOVES], res, exact = 1;
+    if (p->side != g_attacker) {
+        const int n = gen_legal(p, mv);
+        res = 0;
+        for (int i = 0; i < n; i++) {
+            make_move(p, mv[i]);
+            int d = LPV_INF;
+            if (on_path(p->key))
+                ++g_lpv_onpath;
+            else {
+                g_path[g_pathlen++] = p->key;
+                int pn, dn;
+                tt_read_ghi(p->key, &pn, &dn);
+                if (pn == 0 || lpv_reprove(p))
+                    d = lpv_dist(p, 0, B - 1);
+                g_pathlen--;
+            }
+            unmake_move(p);
+            if (d >= B - 1) {   
+                res = d >= LPV_INF / 2 ? LPV_INF : B;
+                exact = 0;
+                break;
+            }
+            res = std::max(res, d + 1);
+        }
+    }
+    else {
+        const int n = gen_checks(p, mv);
+        int best = B, ord[MAXMOVES], opn[MAXMOVES], m = 0;   
+        for (int i = 0; i < n && !g_lpv_abort && best > 1; i++) {   
+            if (root && root_move_perpetual(p, mv[i]))
+                continue;
+            make_move(p, mv[i]);
+            if (on_path(p->key))
+                ++g_lpv_onpath;
+            else {
+                int pn, dn;
+                tt_read_ghi(p->key, &pn, &dn);
+                if (pn == 0) {
+                    g_path[g_pathlen++] = p->key;
+                    const int d = lpv_dist(p, 0, best - 1);
+                    g_pathlen--;
+                    if (d < best - 1)
+                        best = d + 1;
+                }
+                else if (dn != 0) {   
+                    int j = m++;
+                    for (; j > 0 && opn[j - 1] > pn; j--) {
+                        ord[j] = ord[j - 1];
+                        opn[j] = opn[j - 1];
+                    }
+                    ord[j] = i;
+                    opn[j] = pn;
+                }
+            }
+            unmake_move(p);
+        }
+        
+        const int nc = B >= LPV_INF / 2 ? 4 : 2;   
+        for (int c = 0; c < nc && best >= B && !g_lpv_abort; c++)
+            for (int k = 0; k < m && best >= B && !g_lpv_abort; k++) {
+                make_move(p, mv[ord[k]]);
+                g_path[g_pathlen++] = p->key;
+                int pn, dn;
+                tt_read_ghi(p->key, &pn, &dn);
+                if (dn != 0 && (pn == 0 || lpv_reprove(p, LPV_CAPS[c]))) {
+                    const int d = lpv_dist(p, 0, best - 1);
+                    if (d < best - 1)
+                        best = d + 1;
+                }
+                g_pathlen--;
+                unmake_move(p);
+            }
+        if (best < B)
+            res = best;
+        else {
+            res = B;
+            exact = 0;
+        }
+    }
+    if (!g_lpv_abort && (exact ? res < LPV_INF : res < LPV_INF || g_lpv_onpath == op0))   
+        (*g_lpv_memo)[p->key] = exact ? 2 * res : 2 * std::min(res, LPV_INF) + 1;
+    return res;
+}
+static int lpv_walk(Pos* p, std::vector<int>& line) {   
+    const int spl = g_pathlen;
+    int ok = -1;
+    line.clear();
+    while ((int) line.size() < ZYF_MAX_DEPTH - 64) {
+        int mv[MAXMOVES];
+        const int att = p->side == g_attacker, k = att ? gen_checks(p, mv) : gen_legal(p, mv);
+        if (!att && k == 0) {
+            ok = (int) line.size();
+            break;
+        }
+        int best = -1, bd = att ? LPV_INF : -1;
+        for (int i = 0; i < k; i++) {
+            if (att && line.empty() && root_move_perpetual(p, mv[i]))
+                continue;
+            make_move(p, mv[i]);
+            int d = LPV_INF, v;
+            if (!on_path(p->key) && lpv_get(p->key, &v) == 1)
+                d = v;
+            unmake_move(p);
+            if (att ? d < bd : d > bd) {
+                bd = d;
+                best = i;
+            }
+        }
+        if (best < 0 || bd >= LPV_INF)
+            break;
+        make_move(p, mv[best]);
+        line.push_back(mv[best]);
+        g_path[g_pathlen++] = p->key;
+    }
+    for (size_t i = 0; i < line.size(); i++)
+        unmake_move(p);
+    g_pathlen = spl;
+    return ok;
+}
+
+static int lpv_improve(Pos* p, const std::vector<int>& line, long cap) {
+    const int spl = g_pathlen;
+    int got = 0;
+    size_t i = 0;
+    for (; i < line.size() && !g_lpv_abort; i++) {
+        const size_t r = line.size() - i;   
+        if (p->side == g_attacker && r >= 3) {
+            int mv[MAXMOVES];
+            const int k = gen_checks(p, mv);
+            for (int j = 0; j < k && !g_lpv_abort; j++) {
+                if (mv[j] == line[i] || (i == 0 && root_move_perpetual(p, mv[j])))
+                    continue;
+                make_move(p, mv[j]);
+                int pn, dn, rep[MAXMOVES];
+                tt_read_ghi(p->key, &pn, &dn);
+                if (pn != 0 && dn != 0 && !on_path(p->key) && (r >= 5 || gen_legal(p, rep) == 0)) {
+                    g_path[g_pathlen++] = p->key;
+                    got += lpv_reprove(p, cap);
+                    g_pathlen--;
+                }
+                unmake_move(p);
+            }
+            if (now() > g_lpv_deadline || g_usi_user_stop.load(std::memory_order_relaxed))
+                g_lpv_abort = 1;
+        }
+        make_move(p, line[i]);
+        g_path[g_pathlen++] = p->key;
+    }
+    for (size_t j = 0; j < i; j++)
+        unmake_move(p);
+    g_pathlen = spl;
+    return got;
+}
+static std::string lpv_build(Pos root, double budget_s, int* first) {
+    std::unordered_map<uint64_t, int> memo;
+    memo.reserve(1 << 16);
+    g_lpv_memo = &memo;
+    const double t0 = now();
+    g_lpv_deadline = t0 + budget_s;
+    g_lpv_abort = 0;
+    g_lpv_reproofs = 0;
+    g_lpv_rnodes = 0;
+    g_attacker = root.side;
+    const int spl = g_pathlen;
+    g_pathlen = 0;
+    g_path[g_pathlen++] = root.key;
+    std::vector<int> line, best;
+    int d = LPV_INF, rounds = 0, d0 = -1;
+    for (; rounds < 8 && !g_lpv_abort; rounds++) {   
+        memo.clear();
+        g_lpv_onpath = 0;
+        d = lpv_dist(&root, 1, best.empty() ? LPV_INF : (int) best.size());   
+        if (d >= LPV_INF || g_lpv_abort || (!best.empty() && d >= (int) best.size()) || lpv_walk(&root, line) != d)
+            break;
+        best = line;
+        if (d0 < 0) {   
+            d0 = d;
+            g_lpv_deadline = std::min(g_lpv_deadline, now() + 2 * (now() - t0) + 0.2);
+        }
+        printf("info string lpv round %d plies %d %.3fs\n", rounds + 1, d, now() - t0);
+        fflush(stdout);
+        if (!lpv_improve(&root, line, 3000L))
+            break;
+    }
+    std::string out;
+    char mb[8];
+    for (size_t i = 0; i < best.size(); i++) {
+        move_usi(best[i], mb);
+        if (i)
+            out += ' ';
+        out += mb;
+    }
+    if (!best.empty())
+        *first = best[0];
+    printf("info string lpv plies %d first %d rounds %d memo %zu reprove %ld rnodes %ld abort %d %.3fs\n", (int) best.size(), d0,
+           rounds, memo.size(), g_lpv_reproofs, g_lpv_rnodes, g_lpv_abort, now() - t0);
+    fflush(stdout);
+    g_pathlen = spl;
+    g_lpv_memo = nullptr;
+    return out;
+}
+static std::string g_usi_lpv;   
+static char g_pv0[8192];          
+
+static int pv_mate_ok(const char* line) {
+    Pos q = g_usi_pos;
+    const int att = q.side, us0 = usp;
+    int n = 0, lastpd = 0, ok = 1;
+    char tok[16];
+    for (const char* s = line; *s && ok;) {
+        int ti = 0;
+        while (*s == ' ')
+            s++;
+        while (*s && *s != ' ' && ti < 15)
+            tok[ti++] = *s++;
+        tok[ti] = 0;
+        if (!ti)
+            break;
+        const int m = usp < 4000 ? parse_usi_move(&q, tok) : -1;
+        if (m < 0) {
+            ok = 0;
+            break;
+        }
+        const int mover = q.side;
+        make_move(&q, m);
+        if (mover == att && !in_check(&q, q.side))
+            ok = 0;
+        lastpd = mover == att && tok[0] == 'P' && tok[1] == '*';
+        n++;
+    }
+    int rep[MAXMOVES];
+    ok = ok && n % 2 == 1 && !lastpd && gen_legal(&q, rep) == 0;
+    usp = us0;
+    return ok;
+}
+static void usi_print_mate(const char* line) {   
+    if (g_pv0[0] && strcmp(line, g_pv0) && !pv_mate_ok(line) && pv_mate_ok(g_pv0)) {
+        printf("info string lpv fallback pv0\n");
+        line = g_pv0;
+    }
+    printf("checkmate %s\n", line);
+}
+
 static void usi_emit_checkmate(void) {
+    if (g_usi_result.result == 1 && !g_usi_lpv.empty()) {
+        printf("checkmate %s\n", g_usi_lpv.c_str());
+        fflush(stdout);
+        return;
+    }
     if (g_usi_result.result == 1 && g_usi_result.bestmove >= 0) {
         int L = g_usi_result.mate_len;
         if (L > 0) {
@@ -4634,11 +4951,11 @@ static void usi_emit_checkmate(void) {
                 }
             }
             if (pv[0])
-                printf("checkmate %s\n", pv);
+                usi_print_mate(pv);
             else {
                 char mb[8];
                 move_usi(g_usi_result.bestmove, mb);
-                printf("checkmate %s\n", mb);
+                usi_print_mate(mb);
             }
         }
         else {
@@ -4646,7 +4963,7 @@ static void usi_emit_checkmate(void) {
             Pos q2 = g_usi_pos;
             g_attacker = q2.side;
             print_pv_tt(&q2, g_usi_result.bestmove, pv2);
-            printf("checkmate %s\n", pv2);
+            usi_print_mate(pv2);
         }
     }
     else if (g_usi_result.result == 0) {
@@ -4664,18 +4981,48 @@ static void* usi_solver(void* arg) {
     Pos p = g_usi_pos;
     long nodes;
     double tl = g_usi_tlimit;
-    long nl = 1000000000L;
+    
+    const int64_t nl = INT64_MAX;
+    g_usi_lpv.clear();
+    const double ts0 = now();
+    int fm0 = -1;
+    char* const pv0 = g_pv0;
+    pv0[0] = 0;
     g_usi_result.result = solve(&p, nl, tl, &nodes);
     g_usi_result.nodes = nodes;
-    if (g_usi_result.result == 1) {
+    if (g_usi_result.result == 1) {   
+        
+        
+        const double bs = std::min(60.0, std::max(2.0, now() - ts0));
+        const double b = g_usi_deadline > 0 ? std::min(bs, 0.7 * (g_usi_deadline - now())) : bs;
+        int fm = -1;
+        Pos q0 = g_usi_pos;   
+        g_attacker = q0.side;
+        fm0 = first_mate_move(&q0);
+        if (fm0 >= 0) {
+            q0 = g_usi_pos;
+            print_pv_tt(&q0, fm0, pv0);
+        }
+        if (b > 0.05 && !g_usi_user_stop.load())
+            g_usi_lpv = lpv_build(g_usi_pos, b, &fm);
+        if (!g_usi_lpv.empty()) {
+            g_usi_result.bestmove = fm;
+            g_usi_result.mate_len = (int) std::count(g_usi_lpv.begin(), g_usi_lpv.end(), ' ') + 1;
+        }
+    }
+    if (g_usi_result.result == 1 && g_usi_lpv.empty()) {
         Pos q = g_usi_pos;
         g_attacker = q.side;
         g_usi_result.mate_len = mate_len_fast(&q, 399, usi_post_budget());
         Pos q2 = g_usi_pos;
         g_attacker = q2.side;
         g_usi_result.bestmove = first_mate_move(&q2);
+        if (g_usi_result.bestmove < 0 && fm0 >= 0) {   
+            g_usi_result.bestmove = fm0;
+            g_usi_lpv = pv0;
+        }
     }
-    else {
+    else if (g_usi_result.result != 1) {
         g_usi_result.mate_len = -1;
         g_usi_result.bestmove = -1;
     }
